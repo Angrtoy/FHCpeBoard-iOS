@@ -2,16 +2,16 @@ name: FHCpeBoard
 options:
   bundleIdPrefix: com.fhcpeboard
   deploymentTarget:
-    iOS: "14.0"
+    iOS: "15.0"
   createIntermediateGroups: true
   groupSortPosition: top
 
 settings:
   base:
     MARKETING_VERSION: "1.4.3"
-    CURRENT_PROJECT_VERSION: "52"
+    CURRENT_PROJECT_VERSION: "57"
     SWIFT_VERSION: "5.0"
-    IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     CLANG_ENABLE_MODULES: YES
 
 targets:
@@ -35,6 +35,8 @@ targets:
         buildPhase: resources
       - path: FHCpeBoard/Web/ShimPage.js
         buildPhase: resources
+      - path: FHCpeBoard/Assets.xcassets
+        buildPhase: resources
       # 蓝色文件夹引用：整个 assets 目录原样进入 bundle，保持相对路径不变。
       - path: FHCpeBoard/assets
         type: folder
@@ -45,7 +47,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.fhcpeboard.ios
         INFOPLIST_FILE: FHCpeBoard/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         # 默认产出未签名包，交给自签工具处理；有证书时改回 YES 并填 DEVELOPMENT_TEAM。

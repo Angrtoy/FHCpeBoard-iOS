@@ -71,7 +71,14 @@
     nativePing: function () {
       // nativeCore:false 会让版本号显示“兼容模式”，这是 lan_runtime.js 里
       // 本来就支持的降级路径（PDU 解码已由 SmsPdu.js 接管）。
-      return JSON.stringify({ ver: VERSION, nativeCore: false, platform: 'ios' });
+      var net = (window.__IOS_NET && typeof window.__IOS_NET === 'object') ? window.__IOS_NET : {};
+      return JSON.stringify({
+        ver: VERSION,
+        nativeCore: false,
+        platform: 'ios',
+        gateway: net.gateway || '',
+        subnet: net.subnet || ''
+      });
     },
     log: function (text) {
       post({ kind: 'log', text: str(text) });

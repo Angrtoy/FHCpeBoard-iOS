@@ -19,9 +19,9 @@ window.__fetchText = (id,status,text) => {const r=pending.get(id);if(r){pending.
 window.__fetchDone = raw => {const p=JSON.parse(raw),r=pending.get(p.id);if(r){pending.delete(p.id);r.resolve(p);}};
 window.__nativeDone = raw => {const p=JSON.parse(raw),r=pending.get(p.id);if(r){pending.delete(p.id);r.resolve(p.result);}};
 // Native transport failures arrive as status 0 with a reason in the body.
-const transportFailures={DNS_FAILED:'域名无法解析，或解析结果不是可用的设备地址',TLS_CERT_FAILED:'HTTPS 证书无效或与域名不符，已拒绝连接',TLS_FAILED:'HTTPS 连接失败',DEVICE_ADDRESS_REJECTED:'设备地址不被允许',LOCAL_NETWORK_PERMISSION_DENIED:'本地网络权限未开启，请在系统设置中允许后重试'};
+const transportFailures={DNS_FAILED:'域名无法解析，或解析结果不是可用的设备地址',CONNECT_FAILED:'无法连接到设备，请检查设备地址与网络连接',TLS_CERT_FAILED:'HTTPS 证书无效或与域名不符，已拒绝连接',TLS_FAILED:'HTTPS 连接失败',DEVICE_ADDRESS_REJECTED:'设备地址不被允许',LOCAL_NETWORK_PERMISSION_DENIED:'本地网络权限未开启，请在系统设置中允许后重试'};
 window.__nfetch = async (url,options) => {
-  let r;try{r=await nativeCall('f',id=>AndroidCore.fetch(id,url,JSON.stringify(options||{})));}
+  let r;try{const t=options&&Number(options.timeoutMs)>0?Number(options.timeoutMs)+50:60000;r=await nativeCall('f',id=>AndroidCore.fetch(id,url,JSON.stringify(options||{})),t);}
   catch(e){e.code='NETWORK';throw e;}
   const reason=(r.status===0||r.status===403)&&transportFailures[r.text];
   if(reason)throw Object.assign(Error(reason),{code:'NETWORK'});
@@ -35,5 +35,5 @@ window.__nevalJS = async js => {
 };
 window.__nloadHTML = html => nativeCall('h',id=>AndroidCore.loadHTML(id,html));
 </script>
-<script src="network_mode.js"></script><script src="device_address.js"></script><script src="upstream_local.js"></script><script src="air6_api.js"></script><script src="lan_api.js"></script><script src="lan_runtime.js"></script>
+<script src="network_mode.js"></script><script src="device_address.js"></script><script src="upstream_local.js"></script><script src="air6_api.js"></script><script src="air6_eg_qwrt_api.js"></script><script src="lan_api.js"></script><script src="lan_runtime.js"></script>
 </body></html>

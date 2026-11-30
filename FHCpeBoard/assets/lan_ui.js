@@ -44,7 +44,14 @@
   const modal=el('localLoginModal');
   let profileEditorOpen=false;
   const originalOpenLogin=window.openLocalLoginModal,originalCloseLogin=window.closeLocalLoginModal;
-  window.openLocalLoginModal=()=>{profileEditorOpen=true;setBusy(false);send('lanProfileEditing',{open:true});originalOpenLogin();};
+  window.openLocalLoginModal=()=>{
+    profileEditorOpen=true;setBusy(false);send('lanProfileEditing',{open:true});originalOpenLogin();
+    if(!_localAccounts.length){
+      const h=el('localHost'),u=el('localUser');
+      if(h&&h.value==='192.168.8.1')h.value='';
+      if(u&&u.value==='admin')u.value='root';
+    }
+  };
   window.closeLocalLoginModal=()=>{profileEditorOpen=false;originalCloseLogin();send('lanProfileEditing',{open:false});};
   const profileNameLabel=document.createElement('label');profileNameLabel.className='lan-profile-name';profileNameLabel.textContent='配置名称';
   const profileNameInput=document.createElement('input');profileNameInput.id='localProfileName';profileNameInput.type='text';profileNameInput.maxLength=40;profileNameInput.placeholder='例如：家里 Air6（可选）';profileNameLabel.appendChild(profileNameInput);el('localHost').parentNode.appendChild(profileNameLabel);
@@ -82,8 +89,8 @@
     if(busy)return;
     profileDirty=true;
     _localActiveIndex=-1;
-    for(const [id,value] of [['localHost','192.168.8.1'],['localUser','admin'],['localPass',''],['localProfileName','']]){const node=el(id);if(node)node.value=value;}
-    const msg=el('localTestMsg');if(msg)msg.textContent='正在新增设备配置';
+    for(const [id,value] of [['localHost',''],['localUser','root'],['localPass',''],['localProfileName','']]){const node=el(id);if(node)node.value=value;}
+    const msg=el('localTestMsg');if(msg)msg.textContent='点击「自动识别」自动扫描局域网设备，或手动输入设备 IP';
     for(const id of ['lanRefresh','lanReconnect']){const node=el(id);if(node)node.checked=id!=='lanAutoLogin';}
     setAutoRefreshSec(5);
     renderLocalAccounts();syncProfileAction();
@@ -98,7 +105,9 @@
   // A gateway can have more than one management account. Match both fields;
   // never turn an existing admin profile into a different user's profile.
   const normalizedHost=value=>DeviceAddress.parse(value);
-  {const host=el('localHost');if(host){host.placeholder='192.168.8.1、IPv6 或域名';host.inputMode='url';const label=host.parentNode?.querySelector?.('label');if(label)label.textContent='设备地址';}}
+  {const host=el('localHost');if(host){host.placeholder='自动识别或输入 IP（如 192.168.1.1 / 192.168.1.100）';host.inputMode='url';const label=host.parentNode?.querySelector?.('label');if(label)label.textContent='设备地址';}}
+  {const user=el('localUser');if(user){user.placeholder='Air6 填 root / 烽火填 admin';}}
+  {const pass=el('localPass');if(pass){pass.placeholder='设备管理密码（免密设备可留空）';}}
   // The device may be reached over LAN, public IP or a domain; the upstream
   // markup still says "local". Rename the visible labels only.
   {
@@ -116,12 +125,10 @@
   window._saveLocalAccountCore=()=>{
     if(busy)return false;
     try{
-      const host=normalizedHost(el('localHost').value),user=el('localUser').value.trim(),pass=el('localPass').value||'';
-      if(!user)throw Error('请填写账号');
+      const host=normalizedHost(el('localHost').value),user=(el('localUser').value||'').trim()||'root',pass=el('localPass').value||'';
       let index=_localAccounts.findIndex(a=>{try{return normalizedHost(a.host)===host&&(a.user||a.username)===user;}catch(_){return false;}});
       const old=index<0?{}:_localAccounts[index];
-      if(!pass&&!old.pass)throw Error('请输入设备管理密码');
-      const account=Object.assign({},old,{host,user,pass:pass||old.pass});delete account.username;delete account.password;
+      const account=Object.assign({},old,{host,user,pass});delete account.username;delete account.password;
       const customName=el('localProfileName').value.trim();account.name=customName||host;account.nameCustom=!!customName;
       for(const [id,key]of [['lanRefresh','refresh'],['lanReconnect','reconnect']])account[key]=el(id).checked;
       account.refreshSec=autoRefreshSec;
@@ -143,8 +150,30 @@
     button.onclick=window.startNewLocalProfile;
     actions.appendChild(button);
     const saveButton=document.createElement('button');saveButton.id='localSaveProfileBtn';saveButton.type='button';saveButton.textContent='保存配置';saveButton.onclick=window.saveLocalProfile;
-    actions.appendChild(saveButton);accountPicker.parentNode.appendChild(actions);
+    actions.appendChild(saveButton);
+    const discoverButton=document.createElement('button');discoverButton.id='localDiscoverBtn';discoverButton.type='button';discoverButton.textContent='自动识别';
+    discoverButton.onclick=()=>{if(busy)return;send('lanDiscover',{autoConnect:true});};
+    actions.appendChild(discoverButton);
+    accountPicker.parentNode.appendChild(actions);
   }
+  window.lanDiscovered=info=>{
+    if(!info)return;
+    const msg=el('localTestMsg');
+    if(info.scanning){
+      if(msg){msg.textContent=info.message||'正在自动识别局域网设备…';msg.style.color='var(--ios-text-secondary)';}
+      return;
+    }
+    if(info.ok&&info.best){
+      const cleanHost=String(info.best.host||'').replace(/^https?:\/\//,'');
+      if(el('localHost'))el('localHost').value=cleanHost;
+      if(el('localUser'))el('localUser').value=info.best.user||'root';
+      if(el('localPass')&&info.best.passwordless)el('localPass').value='';
+      if(msg){msg.textContent='✓ '+(info.message||'已识别设备');msg.style.color='var(--ios-success)';}
+    }else{
+      if(info.gateway&&el('localHost')&&!el('localHost').value)el('localHost').value=String(info.gateway).replace(/^https?:\/\//,'');
+      if(msg){msg.textContent=info.message||'未自动发现设备，请手动输入 IP';msg.style.color='var(--ios-text-secondary)';}
+    }
+  };
   window.lineConfigResult=function(result){
     if(!result)return;
     _localAccounts=Array.isArray(result.accounts)?result.accounts:[];
@@ -259,7 +288,7 @@
     runtimeCard.style.display=enabled?'':'none';
     if(enabled)gaugeCard?.parentNode?.insertBefore?.(runtimeCard,gaugeCard);else trafficCard?.insertAdjacentElement?.('afterend',runtimeCard);
     if(!headerArrow)return;
-    if(enabled){headerArrow.onclick=null;headerArrow.removeAttribute?.('title');headerArrow.removeAttribute?.('aria-label');if(proDeviceCount){headerArrow.replaceChildren(proDeviceCount);headerArrow.style.display='flex';}else headerArrow.style.display='none';}
+    if(enabled){headerArrow.onclick=()=>window.openClientsModal?.();headerArrow.title='查看接入设备';headerArrow.setAttribute?.('aria-label','查看接入设备');if(proDeviceCount){headerArrow.replaceChildren(proDeviceCount);headerArrow.style.display='flex';headerArrow.style.cursor='pointer';}else headerArrow.style.display='none';}
     else{if(proDeviceCount&&countParent&&!countParent.contains(proDeviceCount))countParent.insertBefore(proDeviceCount,countNext&&countNext.parentNode===countParent?countNext:null);headerArrow.replaceChildren(...arrowChildren);headerArrow.onclick=arrowClick;headerArrow.style.display=arrowDisplay;}
   };
   window._pickLocalDev=index=>{

@@ -51,48 +51,76 @@ final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
 
         guard !stopped.contains(taskID) else { return }
 
-        urlSchemeTask.didReceive(
-            URLResponse(
-                url: url,
-                mimeType: AssetSchemeHandler.mimeType(for: fileURL.pathExtension),
-                expectedContentLength: data.count,
-                textEncodingName: "utf-8"
-            )
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": AssetSchemeHandler.contentType(for: fileURL.pathExtension),
+                "Content-Length": String(data.count),
+                "Cache-Control": "no-cache"
+            ]
+        ) ?? URLResponse(
+            url: url,
+            mimeType: AssetSchemeHandler.mimeType(for: fileURL.pathExtension),
+            expectedContentLength: data.count,
+            textEncodingName: "utf-8"
         )
+        urlSchemeTask.didReceive(response)
         urlSchemeTask.didReceive(data)
         urlSchemeTask.didFinish()
+        stopped.remove(taskID)
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
         stopped.insert(ObjectIdentifier(urlSchemeTask))
     }
 
-    /// 资源不存在：返回空正文，页面侧会表现为资源加载失败而不是崩溃。
+    /// 资源不存在：返回 404 空正文，页面侧会表现为资源加载失败而不是崩溃。
     private func missing(_ task: WKURLSchemeTask, _ taskID: ObjectIdentifier) {
+        defer { stopped.remove(taskID) }
         guard !stopped.contains(taskID), let url = task.request.url else { return }
-        task.didReceive(
-            URLResponse(
-                url: url,
-                mimeType: "text/plain; charset=utf-8",
-                expectedContentLength: 0,
-                textEncodingName: "utf-8"
-            )
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 404,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Length": "0"
+            ]
+        ) ?? URLResponse(
+            url: url,
+            mimeType: "text/plain",
+            expectedContentLength: 0,
+            textEncodingName: "utf-8"
         )
+        task.didReceive(response)
         task.didReceive(Data())
         task.didFinish()
     }
 
     static func mimeType(for pathExtension: String) -> String {
         switch pathExtension.lowercased() {
-        case "html", "htm": return "text/html; charset=utf-8"
-        case "js": return "text/javascript; charset=utf-8"
-        case "css": return "text/css; charset=utf-8"
-        case "json": return "application/json; charset=utf-8"
+        case "html", "htm": return "text/html"
+        case "js": return "text/javascript"
+        case "css": return "text/css"
+        case "json": return "application/json"
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "svg": return "image/svg+xml"
-        case "woff", "woff2": return "font/woff2"
+        case "woff": return "font/woff"
+        case "woff2": return "font/woff2"
         default: return "application/octet-stream"
+        }
+    }
+
+    static func contentType(for pathExtension: String) -> String {
+        let mime = mimeType(for: pathExtension)
+        switch pathExtension.lowercased() {
+        case "html", "htm", "js", "css", "json", "svg":
+            return "\(mime); charset=utf-8"
+        default:
+            return mime
         }
     }
 }

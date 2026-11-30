@@ -4,6 +4,7 @@
   const upstream=typeof module!=='undefined'?require('./upstream_local.js'):root.UpstreamLocal;
   const DeviceAddress=typeof module!=='undefined'?require('./device_address.js'):root.DeviceAddress;
   const air6=typeof module!=='undefined'?require('./air6_api.js'):root.Air6Local;
+  const air6EgQwrt=typeof module!=='undefined'?require('./air6_eg_qwrt_api.js'):root.Air6EgQwrt;
   const IV='opqrstuvwxyz{|}~';
   // IPv4 or IPv6, LAN or public; see device_address.js.
   const address=value=>DeviceAddress.parse(value);
@@ -25,8 +26,22 @@
       return (await response.text()).trim();
     }
     login(user,password){return this.serial(async()=>{
-      if(air6&&(this.options.fhLine==='air6'||await air6.detect({host:this.base,fetch:this.fetch})))this.engine=air6.create(Object.assign({},this.options,{host:this.base,platform:this.platform}));
-      else this.engine=this.platform;
+      const cachedLine=this.options.fhLine;
+      let egQwrt=null;
+      if(air6EgQwrt){
+        if(cachedLine==='air6-eg'||cachedLine==='air6-qwrt'){
+          egQwrt=await air6EgQwrt.detect({host:this.base,fetch:this.fetch});
+        }else if(cachedLine!=='air6'){
+          egQwrt=await air6EgQwrt.detect({host:this.base,fetch:this.fetch});
+        }
+      }
+      if(egQwrt){
+        this.engine=air6EgQwrt.create(Object.assign({},this.options,{host:this.base,fhLine:egQwrt.fhLine,platform:this.platform}));
+      }else if(air6&&(cachedLine==='air6'||await air6.detect({host:this.base,fetch:this.fetch}))){
+        this.engine=air6.create(Object.assign({},this.options,{host:this.base,platform:this.platform}));
+      }else{
+        this.engine=this.platform;
+      }
       const result=await this.engine.connect(user,password);this.line=result.line;return result;
     });}
     request(schema,endpoint){return this.serial(()=>this.engine.request(schema,endpoint));}

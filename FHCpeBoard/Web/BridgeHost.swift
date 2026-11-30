@@ -55,7 +55,7 @@ final class BridgeHost: NSObject, WKScriptMessageHandler {
 
         case "post":
             let json = body["json"] as? String ?? "{}"
-            runtime?.evaluateJavaScript("window.__onPageMessage && window.__onPageMessage(\(json));") { _, _ in }
+            callRuntime("window.__onPageMessage", args: [json])
 
         case "wificacheset":
             let scope = BridgeHost.string(body["scope"])
@@ -114,7 +114,7 @@ final class BridgeHost: NSObject, WKScriptMessageHandler {
     /// 用 `apply(null, [...])` 传参，避免手写 JS 字符串拼接带来的转义风险。
     private func callRuntime(_ function: String, args: [Any]) {
         guard let runtime = runtime, let json = BridgeHost.json(args) else { return }
-        runtime.evaluateJavaScript("\(function).apply(null, \(json));") { _, _ in }
+        runtime.evaluateJavaScript("if (typeof \(function) === 'function') { \(function).apply(null, \(json)); }") { _, _ in }
     }
 
     private static func json(_ object: Any) -> String? {

@@ -11,3 +11,9 @@ xcuserdata/
 
 # 本地调试
 node_modules/
+
+# Android / Gradle 构建产物
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

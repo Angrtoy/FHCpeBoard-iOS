@@ -45,7 +45,40 @@ final class WebHostViewController: UIViewController {
         view.backgroundColor = .systemBackground
         buildWebViews()
         installDiagnostics()
+        installLifecycleObservers()
         loadRuntime()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func installLifecycleObservers() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleDidBecomeActive() {
+        setAppActive(true)
+    }
+
+    @objc private func handleWillResignActive() {
+        setAppActive(false)
+    }
+
+    func setAppActive(_ active: Bool) {
+        let flag = active ? "true" : "false"
+        runtime?.evaluateJavaScript("window.__lanActive && window.__lanActive(\(flag));") { _, _ in }
     }
 
     override func viewDidLayoutSubviews() {
@@ -67,6 +100,7 @@ final class WebHostViewController: UIViewController {
             "window.__IOS_KV = \(jsLiteral(KeyValueStore.snapshot()));",
             "window.__IOS_ASSETS = \(jsLiteral(loadAssetTexts()));",
             "window.__IOS_VERSION = \(jsLiteral(versionString));",
+            "window.__IOS_NET = \(jsLiteral(NetworkGateway.snapshot()));",
             "window.__IOS_LS = \(jsLiteral(localStorageSnapshot()));",
             bundleScript(named: "StorageShim"),
             bundleScript(named: "SmsPdu"),
@@ -85,7 +119,9 @@ final class WebHostViewController: UIViewController {
         runtime = makeWebView(bridge: runtimeBridge, scripts: runtimeScripts, opaque: false)
         page = makeWebView(bridge: pageBridge, scripts: pageScripts, opaque: true)
         page.navigationDelegate = self
+        page.uiDelegate = self
         runtime.navigationDelegate = self
+        runtime.uiDelegate = self
 
         pageBridge.runtime = runtime
         runtimeBridge.page = page
@@ -116,7 +152,9 @@ final class WebHostViewController: UIViewController {
     private func makeWebView(bridge: BridgeHost, scripts: [String], opaque: Bool) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
-        configuration.setURLSchemeHandler(AssetSchemeHandler(), forURLScheme: AssetSchemeHandler.scheme)
+        if !WKWebView.handlesURLScheme(AssetSchemeHandler.scheme) {
+            configuration.setURLSchemeHandler(AssetSchemeHandler(), forURLScheme: AssetSchemeHandler.scheme)
+        }
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -168,7 +206,7 @@ final class WebHostViewController: UIViewController {
         let top = view.safeAreaLayoutGuide.topAnchor
         NSLayoutConstraint.activate([
             diagLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            diagLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: 8),
+            diagLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             diagLabel.topAnchor.constraint(equalTo: top, constant: 8),
             diagLabel.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -8)
         ])
@@ -244,6 +282,17 @@ final class WebHostViewController: UIViewController {
     }
 
     private func jsLiteral(_ object: Any) -> String {
+        if let text = object as? String {
+            guard let data = try? JSONSerialization.data(withJSONObject: [text], options: []),
+                  let arrayJSON = String(data: data, encoding: .utf8),
+                  arrayJSON.count >= 2 else {
+                return "\"\""
+            }
+            let inner = String(arrayJSON.dropFirst().dropLast())
+            return inner
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        }
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: []),
               let text = String(data: data, encoding: .utf8) else {
@@ -260,8 +309,11 @@ final class WebHostViewController: UIViewController {
 
 extension WebHostViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView === runtime { logDiagnostic("runtime didFinish") }
-        resolvePendingLoad(result: "true")
+        if webView === runtime {
+            logDiagnostic("runtime didFinish")
+        } else if webView === page {
+            resolvePendingLoad(result: "true")
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -298,5 +350,69 @@ extension WebHostViewController: WKNavigationDelegate {
             return
         }
         decisionHandler(.allow)
+    }
+}
+
+// MARK: - 原生弹窗（alert / confirm / prompt，否则 WKWebView 中 confirm 永远返回 false）
+
+extension WebHostViewController: WKUIDelegate {
+    private func topPresenter() -> UIViewController? {
+        guard view.window != nil else { return nil }
+        var top: UIViewController = self
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard let presenter = topPresenter() else {
+            completionHandler()
+            return
+        }
+        let alert = UIAlertController(title: "提示", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let presenter = topPresenter() else {
+            completionHandler(false)
+            return
+        }
+        let alert = UIAlertController(title: "确认操作", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        guard let presenter = topPresenter() else {
+            completionHandler(nil)
+            return
+        }
+        let alert = UIAlertController(title: prompt, message: nil, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        presenter.present(alert, animated: true)
     }
 }

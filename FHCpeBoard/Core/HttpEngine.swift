@@ -49,8 +49,13 @@ final class HttpEngine {
         request.httpMethod = (options["method"] as? String)?.uppercased() ?? "GET"
 
         if let headers = options["headers"] as? [String: Any] {
+            var hasExplicitCookie = false
             for (name, value) in headers {
+                if name.lowercased() == "cookie" { hasExplicitCookie = true }
                 request.setValue(String(describing: value), forHTTPHeaderField: name)
+            }
+            if hasExplicitCookie {
+                request.httpShouldHandleCookies = false
             }
         }
         if let body = options["body"] as? String {
@@ -108,8 +113,10 @@ final class HttpEngine {
     private static func failureCode(for error: Error) -> String {
         let code = (error as NSError).code
         switch code {
-        case NSURLErrorCannotFindHost, -1004, -1005:
+        case NSURLErrorCannotFindHost, -1006:
             return "DNS_FAILED"
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet:
+            return "CONNECT_FAILED"
         case -1200, -1201, -1202, -1203, -1204, -1205, -1206:
             return "TLS_CERT_FAILED"
         case NSURLErrorCancelled:
