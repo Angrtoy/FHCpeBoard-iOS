@@ -128,7 +128,7 @@
       const host=normalizedHost(el('localHost').value),user=(el('localUser').value||'').trim()||'root',pass=el('localPass').value||'';
       let index=_localAccounts.findIndex(a=>{try{return normalizedHost(a.host)===host&&(a.user||a.username)===user;}catch(_){return false;}});
       const old=index<0?{}:_localAccounts[index];
-      const account=Object.assign({},old,{host,user,pass});delete account.username;delete account.password;
+      const account=Object.assign({},old,{host,user,pass,fhLine:''});delete account.username;delete account.password;
       const customName=el('localProfileName').value.trim();account.name=customName||host;account.nameCustom=!!customName;
       for(const [id,key]of [['lanRefresh','refresh'],['lanReconnect','reconnect']])account[key]=el(id).checked;
       account.refreshSec=autoRefreshSec;
@@ -165,9 +165,18 @@
     }
     if(info.ok&&info.best){
       const cleanHost=String(info.best.host||'').replace(/^https?:\/\//,'');
+      const matchedIdx=_localAccounts.findIndex(a=>{try{return normalizedHost(a.host)===normalizedHost(info.best.host);}catch(_){return false;}});
+      profileDirty=true;
+      if(matchedIdx>=0){
+        _localActiveIndex=matchedIdx;
+      }else{
+        _localActiveIndex=-1;
+        if(el('localPass'))el('localPass').value='';
+      }
       if(el('localHost'))el('localHost').value=cleanHost;
       if(el('localUser'))el('localUser').value=info.best.user||'root';
       if(el('localPass')&&info.best.passwordless)el('localPass').value='';
+      renderLocalAccounts();syncProfileAction();
       if(msg){msg.textContent='✓ '+(info.message||'已识别设备');msg.style.color='var(--ios-success)';}
     }else{
       if(info.gateway&&el('localHost')&&!el('localHost').value)el('localHost').value=String(info.gateway).replace(/^https?:\/\//,'');

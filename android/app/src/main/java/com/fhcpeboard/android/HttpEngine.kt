@@ -8,6 +8,7 @@ import java.net.CookieManager
 import java.net.CookiePolicy
 import java.net.HttpCookie
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
@@ -93,13 +94,16 @@ class HttpEngine {
 
         var conn: HttpURLConnection? = null
         try {
-            conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
+            val isPrivateLan = isPrivateIPv4(host)
+            val opened = if (isPrivateLan) parsedUrl.openConnection(Proxy.NO_PROXY) else parsedUrl.openConnection()
+            conn = (opened as HttpURLConnection).apply {
                 requestMethod = method
-                connectTimeout = minOf(timeoutMs, 15000)
+                connectTimeout = minOf(timeoutMs, 10000)
                 readTimeout = timeoutMs
                 useCaches = false
                 instanceFollowRedirects = true
                 doInput = true
+                if (isPrivateLan) setRequestProperty("Connection", "close")
             }
 
             var hasExplicitCookie = false
@@ -107,8 +111,12 @@ class HttpEngine {
                 val keys = headersObj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    if (k.equals("cookie", ignoreCase = true)) hasExplicitCookie = true
-                    conn.setRequestProperty(k, headersObj.optString(k, ""))
+                    val v = headersObj.optString(k, "")
+                    if (k.equals("cookie", ignoreCase = true)) {
+                        hasExplicitCookie = true
+                        if (v.isEmpty()) continue
+                    }
+                    conn.setRequestProperty(k, v)
                 }
             }
 
@@ -166,7 +174,7 @@ class HttpEngine {
         } catch (e: ConnectException) {
             return HttpResult(0, "CONNECT_FAILED")
         } catch (e: SocketTimeoutException) {
-            return HttpResult(0, "NETWORK_ERROR")
+            return HttpResult(0, "TIMEOUT")
         } catch (e: SSLHandshakeException) {
             return HttpResult(0, "TLS_CERT_FAILED")
         } catch (e: SSLException) {
@@ -189,6 +197,14 @@ class HttpEngine {
         } catch (_: Exception) {
             utf8
         }
+    }
+
+    private fun isPrivateIPv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val nums = parts.map { it.toIntOrNull() ?: return false }
+        if (nums.any { it < 0 || it > 255 }) return false
+        return nums[0] == 10 || (nums[0] == 172 && nums[1] in 16..31) || (nums[0] == 192 && nums[1] == 168)
     }
 
     companion object {

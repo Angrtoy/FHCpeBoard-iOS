@@ -114,15 +114,30 @@ final class BridgeHost: NSObject, WKScriptMessageHandler {
     /// 用 `apply(null, [...])` 传参，避免手写 JS 字符串拼接带来的转义风险。
     private func callRuntime(_ function: String, args: [Any]) {
         guard let runtime = runtime, let json = BridgeHost.json(args) else { return }
-        runtime.evaluateJavaScript("if (typeof \(function) === 'function') { \(function).apply(null, \(json)); }") { _, _ in }
+        let script = "if (typeof \(function) === 'function') { \(function).apply(null, \(json)); }"
+        let invoke = { [weak self] in
+            runtime.evaluateJavaScript(script) { _, error in
+                if let error = error {
+                    self?.onDiagnostic?("callRuntime(\(function)) err: \(error.localizedDescription)")
+                }
+            }
+        }
+        if Thread.isMainThread {
+            invoke()
+        } else {
+            DispatchQueue.main.async(execute: invoke)
+        }
     }
 
     private static func json(_ object: Any) -> String? {
         guard JSONSerialization.isValidJSONObject(object),
-              let data = try? JSONSerialization.data(withJSONObject: object, options: []) else {
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let text = String(data: data, encoding: .utf8) else {
             return nil
         }
-        return String(data: data, encoding: .utf8)
+        return text
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 
     private static func string(_ value: Any?) -> String {

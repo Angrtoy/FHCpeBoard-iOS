@@ -19,12 +19,18 @@ window.__fetchText = (id,status,text) => {const r=pending.get(id);if(r){pending.
 window.__fetchDone = raw => {const p=JSON.parse(raw),r=pending.get(p.id);if(r){pending.delete(p.id);r.resolve(p);}};
 window.__nativeDone = raw => {const p=JSON.parse(raw),r=pending.get(p.id);if(r){pending.delete(p.id);r.resolve(p.result);}};
 // Native transport failures arrive as status 0 with a reason in the body.
-const transportFailures={DNS_FAILED:'域名无法解析，或解析结果不是可用的设备地址',CONNECT_FAILED:'无法连接到设备，请检查设备地址与网络连接',TLS_CERT_FAILED:'HTTPS 证书无效或与域名不符，已拒绝连接',TLS_FAILED:'HTTPS 连接失败',DEVICE_ADDRESS_REJECTED:'设备地址不被允许',LOCAL_NETWORK_PERMISSION_DENIED:'本地网络权限未开启，请在系统设置中允许后重试'};
+const transportFailures={DNS_FAILED:'域名无法解析，或解析结果不是可用的设备地址',CONNECT_FAILED:'无法连接到设备，请检查设备地址、路由器 Wi-Fi 与本地网络权限',TIMEOUT:'设备响应超时，请确认已连路由器 Wi-Fi、已开启「本地网络」权限且无代理劫持',NETWORK_ERROR:'无法连接到设备，请检查网络或设备地址',TLS_CERT_FAILED:'HTTPS 证书无效或与域名不符，已拒绝连接',TLS_FAILED:'HTTPS 连接失败',DEVICE_ADDRESS_REJECTED:'设备地址不被允许',LOCAL_NETWORK_PERMISSION_DENIED:'本地网络权限未开启，请在 iOS 设置 → CPE Board 中打开「本地网络」后重试'};
 window.__nfetch = async (url,options) => {
-  let r;try{const t=options&&Number(options.timeoutMs)>0?Number(options.timeoutMs)+50:60000;r=await nativeCall('f',id=>AndroidCore.fetch(id,url,JSON.stringify(options||{})),t);}
+  // JS 侧看门狗必须长于原生 HttpEngine 硬超时（+3500ms），确保原生先取消 socket 并回传精确错误码与诊断详情。
+  let r;try{const baseT=options&&Number(options.timeoutMs)>0?Number(options.timeoutMs):20000;const margin=baseT<500?50:3500;r=await nativeCall('f',id=>AndroidCore.fetch(id,url,JSON.stringify(options||{})),baseT+margin);}
   catch(e){e.code='NETWORK';throw e;}
-  const reason=(r.status===0||r.status===403)&&transportFailures[r.text];
-  if(reason)throw Object.assign(Error(reason),{code:'NETWORK'});
+  const rawText=String(r.text||'');
+  const sep=rawText.indexOf('|');
+  const failKey=sep>=0?rawText.slice(0,sep):rawText;
+  const failDetail=sep>=0?rawText.slice(sep+1):'';
+  const reason=(r.status===0||r.status===403)&&transportFailures[failKey];
+  if(reason)throw Object.assign(Error(failDetail?reason+'（'+failDetail+'）':reason),{code:'NETWORK'});
+  if(r.status===0)throw Object.assign(Error('无法连接到设备，请检查设备地址与网络连接'+(failDetail?'（'+failDetail+'）':'')),{code:'NETWORK'});
   if([502,503,504,520,521,522,523,524,525,526,530].includes(r.status))throw Object.assign(Error('隧道或代理暂时不可用（HTTP '+r.status+'），稍后自动重试'),{code:'NETWORK'});
   return {status:r.status,ok:r.status>=200&&r.status<300,text:async()=>r.text};
 };

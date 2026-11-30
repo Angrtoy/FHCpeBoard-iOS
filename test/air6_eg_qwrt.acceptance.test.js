@@ -177,8 +177,9 @@ async function runMockEgSuite() {
     const authed = () => {
       if (!state.passwordConfigured) return true;
       const hdr = String(req.headers['x-air6-session'] || '');
+      const auth = String(req.headers['authorization'] || '');
       const ck = String(req.headers['cookie'] || '');
-      return hdr === state.sessionToken || ck.includes('air6_sid=' + state.sessionToken);
+      return hdr === state.sessionToken || auth === 'Bearer ' + state.sessionToken || ck.includes('air6_sid=' + state.sessionToken);
     };
 
     if (req.method === 'GET') {
@@ -344,6 +345,18 @@ async function runMockEgSuite() {
       state.cellLocked = true; state.cellLockArfcn = String(body.arfcn); state.cellLockPci = String(body.pci ?? '');
       return send(200, { ok: true, message: '小区已锁定' });
     }
+    if (body.action === 'optimize_cellular') {
+      state.lastOptimizePreset = body.preset;
+      if (body.preset === 'prefer_100m') {
+        state.cellLocked = true; state.cellLockArfcn = '504990'; state.cellLockPci = '';
+        return send(200, { ok: true, message: '百兆主载波优选成功（聚合兼容 Mode 2）' });
+      }
+      if (body.preset === 'auto_max_ca') {
+        state.cellLocked = false; state.cellLockArfcn = ''; state.cellLockPci = '';
+        return send(200, { ok: true, message: '智能满血多载波已启用：已解除频点锁定' });
+      }
+      return send(200, { ok: true, message: '蜂窝优化已生效' });
+    }
     if (body.action === 'save_wifi') {
       if (body.bands?.b5g?.ssid) state.wifi5gSsid = body.bands.b5g.ssid;
       if (body.mloEnabled !== undefined) {
@@ -462,6 +475,10 @@ async function runMockEgSuite() {
     await api.action({ action: 'toggleLed', switch: '0' });
     check('EG 指示灯开关生效', state.ledEnabled === false);
 
+    await api.action({ action: 'air6NetMaint', op: 'prefer_100m' });
+    check('EG 优选 100MHz 5G-A 主载波 (Mode 2) 生效', state.lastOptimizePreset === 'prefer_100m' && state.cellLocked === true && rec.last('air6NetMaintData').ok === true);
+    await api.action({ action: 'air6NetMaint', op: 'auto_max_ca' });
+    check('EG 全自动多载波驻网解除频点锁定生效', state.lastOptimizePreset === 'auto_max_ca' && state.cellLocked === false && rec.last('air6NetMaintData').ok === true);
     await api.action({ action: 'air6NetMaint', op: 'restart_wan' });
     await api.action({ action: 'air6NetMaint', op: 'reboot_modem' });
     await api.action({ action: 'air6NetMaint', op: 'apn', apn: 'ctnet5g', pdpType: 'IPV4V6' });
@@ -522,6 +539,16 @@ async function runMockEgSuite() {
 
     const okPwd = await apiPwd.login('root', state.validPassword);
     check('EG 正确密码登录成功并携带会话令牌', okPwd.result === 0 && (await apiPwd.probe()) === true);
+
+    // 10b. EG session expiry -> transparent reauth() keeps telemetry/probe working
+    state.sessionToken = 'c'.repeat(64);
+    const afterReauth = await apiPwd.sample({ fresh: true });
+    check('EG 会话失效后透明自动重签继续工作', afterReauth.deviceOnline === true && (await apiPwd.probe()) === true);
+
+    // 10c. Stale fhLine="air6" (cmodem) profile automatically recovers to Air6 EG
+    const staleApi = new LanApi({ host, fhLine: 'air6', fetch: mockFetch, evalJS: rec.evalJS });
+    const staleRes = await staleApi.login('root', state.validPassword);
+    check('旧配置缓存 fhLine=air6 自动切换识别为 Air6 EG', staleRes.result === 0 && staleRes.line.fhLine === 'air6-eg');
   } finally {
     server.close();
   }
@@ -644,12 +671,22 @@ async function runMockQwrtSuite() {
       if (act === 'sms_list') return send(200, { ok: true, messages: [] });
       return send(200, { ok: true });
     }
+    if (body.action === 'auth_login') {
+      if (body.password === state.rootPwd) {
+        return send(200, { ok: true, authenticated: true, passwordConfigured: true, sessionToken: state.sessionToken || 'd'.repeat(64), ubusSid: state.validSid });
+      }
+      return send(401, { ok: false, authRequired: true, error: '管理员密码错误' });
+    }
     if (!authed) return send(401, { ok: false, authRequired: true });
     if (body.action === 'run_at') {
       return send(200, { ok: true, output: '+CGMR: MOLY.NR16.R2.MD800.MP.V86.P56\nOK', lines: ['+CGMR: MOLY.NR16.R2.MD800.MP.V86.P56', 'OK'] });
     }
+    if (body.action === 'optimize_cellular') {
+      state.lastOptimizePreset = body.preset;
+      return send(200, { ok: true, message: body.preset === 'prefer_100m' ? '百兆主载波优选成功（Mode 2）' : '全自动多载波驻网已启用' });
+    }
     return send(200, { ok: true });
-  });
+  }, '192.168.99.1');
 
   try {
     const rec = createEvalRecorder();
@@ -687,6 +724,11 @@ async function runMockQwrtSuite() {
     const clients = rec.last('air6ClientsData').rows;
     check('QWRT 客户端合并 DHCPv6 地址', clients[0].ipv4.includes('192.168.1.157') && clients[0].ipv6.includes('2409:8d5a::157'));
 
+    await api.action({ action: 'air6NetMaint', op: 'prefer_100m' });
+    check('QWRT 优选 100MHz 5G-A 主载波生效', state.lastOptimizePreset === 'prefer_100m' && rec.last('air6NetMaintData').ok === true);
+    await api.action({ action: 'air6NetMaint', op: 'auto_max_ca' });
+    check('QWRT 全自动驻网生效', state.lastOptimizePreset === 'auto_max_ca' && rec.last('air6NetMaintData').ok === true);
+
     await api.action({ action: 'wanInfo' });
     check('QWRT WAN 信息走 ubus 含 DNS', rec.last('air6WanData').items[0]['dns-server'][0] === '223.5.5.5');
 
@@ -695,6 +737,18 @@ async function runMockQwrtSuite() {
 
     await api.action({ action: 'sendAtCommand', cmd: 'AT+CGMR' });
     check('QWRT AT 字符串输出解析正常', rec.last('atResult').ok === true && rec.last('atResult').output.includes('V86.P56'));
+
+    // Simulate 300s rpcd ubus session expiration -> transparent reauth() must renew seamlessly!
+    state.validSid = 'cafebabe9876543210fedcba98765432';
+    await api.action({ action: 'air6WifiLoad' });
+    const wAfter = rec.last('air6WifiData');
+    const sAfter = await api.sample({ fresh: true });
+    check('QWRT 300s ubus 会话过期后自动无感续签，Wi-Fi/遥测不中断', wAfter?.ok === true && sAfter.deviceOnline === true && (await api.probe()) === true);
+
+    // Accidental "admin" username with valid root password on custom gateway 192.168.99.1
+    const apiAdmin = new LanApi({ host, fetch: mockFetch, evalJS: rec.evalJS });
+    const adminLogin = await apiAdmin.login('admin', state.rootPwd);
+    check('QWRT 自定义网关 192.168.99.1 + 误填 admin 账号自动回退 root 登录成功', adminLogin.result === 0 && adminLogin.line.fhLine === 'air6-qwrt');
   } finally {
     server.close();
   }

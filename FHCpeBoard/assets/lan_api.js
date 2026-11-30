@@ -27,17 +27,33 @@
     }
     login(user,password){return this.serial(async()=>{
       const cachedLine=this.options.fhLine;
-      let egQwrt=null;
-      if(air6EgQwrt){
+      const probeTimeout=4000;
+      const runDetect=async()=>{
         if(cachedLine==='air6-eg'||cachedLine==='air6-qwrt'){
-          egQwrt=await air6EgQwrt.detect({host:this.base,fetch:this.fetch});
-        }else if(cachedLine!=='air6'){
-          egQwrt=await air6EgQwrt.detect({host:this.base,fetch:this.fetch});
+          const hit=await air6EgQwrt.probeEndpoint({host:this.base,fetch:this.fetch,reportTransportError:true},cachedLine,probeTimeout);
+          if(hit)return hit;
+          return air6EgQwrt.detect({host:this.base,fetch:this.fetch,timeoutMs:probeTimeout,reportTransportError:true});
         }
+        return air6EgQwrt.detect({host:this.base,fetch:this.fetch,timeoutMs:probeTimeout,reportTransportError:true});
+      };
+      let egQwrt=null,cmodemHit=false;
+      if(air6EgQwrt&&cachedLine!=='air6'){
+        egQwrt=await runDetect();
       }
-      if(egQwrt){
-        this.engine=air6EgQwrt.create(Object.assign({},this.options,{host:this.base,fhLine:egQwrt.fhLine,platform:this.platform}));
-      }else if(air6&&(cachedLine==='air6'||await air6.detect({host:this.base,fetch:this.fetch}))){
+      if(egQwrt?.transportError){
+        throw problem(egQwrt.transportError,'NETWORK');
+      }
+      if(!egQwrt&&air6){
+        cmodemHit=await air6.detect({host:this.base,fetch:this.fetch});
+      }
+      if(!egQwrt&&!cmodemHit&&air6EgQwrt&&cachedLine==='air6'){
+        // Profile had stale cmodem fhLine, but router was switched/reflashed to Air6 EG or QWRT.
+        egQwrt=await air6EgQwrt.detect({host:this.base,fetch:this.fetch,timeoutMs:probeTimeout,reportTransportError:true});
+        if(egQwrt?.transportError)throw problem(egQwrt.transportError,'NETWORK');
+      }
+      if(egQwrt&&egQwrt.fhLine){
+        this.engine=air6EgQwrt.create(Object.assign({},this.options,{host:this.base,fhLine:egQwrt.fhLine,initialDetected:egQwrt,platform:this.platform}));
+      }else if(cmodemHit){
         this.engine=air6.create(Object.assign({},this.options,{host:this.base,platform:this.platform}));
       }else{
         this.engine=this.platform;

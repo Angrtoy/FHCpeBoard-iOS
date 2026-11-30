@@ -400,36 +400,68 @@
       cells:list(cells)
     };
   }
-  async function probeEndpoint(options,fhLine,timeoutMs=2200){
+  async function probeEndpoint(options,fhLine,timeoutMs=4000){
     const info=ENDPOINTS[fhLine];
     try{
       const r=await options.fetch(options.host+info.api+'?action=auth_status',{
         method:'GET',
-        headers:{Accept:'application/json, text/plain, */*'},
+        headers:{Accept:'application/json, text/plain, */*',Cookie:''},
         timeoutMs
       });
-      if(!r||r.status!==200)return null;
-      let data;try{data=JSON.parse(await r.text());}catch(_){return null;}
+      if(!r)return options.reportTransportError?{transportError:'无法连接到设备，请检查设备地址与网络连接'}:null;
+      if(r.status===0)return options.reportTransportError?{transportError:'无法连接到设备，请检查设备地址与网络连接'}:null;
+      const txt=await r.text();
+      let data;try{data=JSON.parse(txt);}catch(_){return null;}
       if(!data||typeof data!=='object'||typeof data.ok!=='boolean')return null;
+      if(r.status===403&&data.ok===false&&data.error){
+        return Object.assign({fhLine},info,{authStatus:{ok:false,blockedError:String(data.error)}});
+      }
+      if(r.status===401&&data.authRequired){
+        return Object.assign({fhLine},info,{authStatus:{ok:true,passwordConfigured:true,authenticated:false}});
+      }
+      if(r.status===400&&data.ok===false&&typeof data.error==='string'&&/未知|action/i.test(data.error)){
+        return Object.assign({fhLine},info,{authStatus:{ok:true,passwordConfigured:false,authenticated:true}});
+      }
+      if(r.status!==200)return null;
       if(!('authenticated' in data)&&!('passwordConfigured' in data))return null;
       return Object.assign({fhLine},info,{authStatus:data});
-    }catch(_){return null;}
+    }catch(e){
+      if(options.reportTransportError)return {transportError:e?.message||'无法连接到设备，请检查设备地址与网络连接'};
+      return null;
+    }
   }
   async function detect(options){
-    const timeoutMs=options.timeoutMs||2200;
-    const [eg,qwrt]=await Promise.all([
+    const timeoutMs=options.timeoutMs||4000;
+    const tasks=[
       probeEndpoint(options,'air6-eg',timeoutMs),
       probeEndpoint(options,'air6-qwrt',timeoutMs)
-    ]);
-    return eg||qwrt||null;
+    ];
+    return new Promise(resolve=>{
+      let remaining=tasks.length,done=false;
+      const errors=[];
+      for(const p of tasks){
+        Promise.resolve(p).then(res=>{
+          if(done)return;
+          if(res&&res.fhLine){done=true;resolve(res);return;}
+          if(res&&res.transportError)errors.push(res.transportError);
+          if(--remaining===0&&!done){
+            done=true;
+            resolve(options.reportTransportError&&errors.length===tasks.length?{transportError:errors[0]}:null);
+          }
+        }).catch(()=>{
+          if(!done&&--remaining===0){done=true;resolve(null);}
+        });
+      }
+    });
   }
   function create(options){
     const initialLine=ENDPOINTS[options.fhLine]?options.fhLine:'air6-qwrt';
     let spec=ENDPOINTS[initialLine];
     let fhLine=initialLine;
     const base=options.host;
-    let authenticated=false,sessionToken='',ubusSid='',lastTelemetry=null,lastTelemetryAt=0,lastScan=null,lastScanAt=0;
-    let baseband='',basebandProbed=false,qosInfo=null,qosAt=0,pdpInfo={apn:'',dns:[]},csqRssi=null,deviceMac='',ledState=undefined,ledPollInterval=15;
+    let authenticated=false,sessionToken='',ubusSid='',savedUser='root',savedPassword='',reauthPromise=null,atQueue=Promise.resolve(),lastTelemetry=null,lastTelemetryAt=0,lastScan=null,lastScanAt=0;
+    let initialDetected=options.initialDetected&&options.initialDetected.fhLine?options.initialDetected:null;
+    let baseband='',basebandProbed=false,dataCids=null,dataCidsAt=0,qosInfo=null,qosAt=0,pdpInfo={apn:'',dns:[]},csqRssi=null,deviceMac='',ledState=undefined,ledPollInterval=15;
     let otaData=null,otaAt=0,firmwareInfo=null,lastWanCounter=null,smsSnapshot=null,smsSnapshotAt=0;
     let responseRequestId;
     const emit=(name,data)=>options.evalJS?options.evalJS('window.'+name+' && window.'+name+'('+JSON.stringify(responseRequestId&&data&&typeof data==='object'?Object.assign({},data,{requestId:responseRequestId}):data).replace(/</g,'\\u003c')+');'):Promise.resolve();
@@ -461,31 +493,91 @@
 
     function authHeaders(extra={}){
       const h=Object.assign({Accept:'application/json, text/plain, */*'},extra);
+      const ck=[];
       if(sessionToken){
+        h['Authorization']='Bearer '+sessionToken;
         h['X-Air6-Session']=sessionToken;
-        h['Cookie']='air6_sid='+sessionToken;
-      }else if(ubusSid){
-        h['Cookie']='sysauth_http='+ubusSid+'; sysauth='+ubusSid;
+        ck.push('air6_sid='+sessionToken);
       }
+      if(ubusSid){
+        h['X-Ubus-Session']=ubusSid;
+        ck.push('sysauth_http='+ubusSid,'sysauth='+ubusSid);
+      }
+      if(ck.length)h['Cookie']=ck.join('; ');
       return h;
     }
-    async function apiGet(action,params={},timeoutMs=15000){
+    async function reauth(){
+      if(!authenticated)return false;
+      if(reauthPromise)return reauthPromise;
+      reauthPromise=(async()=>{
+        try{
+          if(spec.variant==='eg'){
+            if(!savedPassword)return false;
+            const r=await options.fetch(base+spec.api,{
+              method:'POST',
+              headers:{Accept:'application/json, text/plain, */*','Content-Type':'application/json; charset=UTF-8',Cookie:''},
+              body:JSON.stringify({action:'auth_login',password:savedPassword}),
+              timeoutMs:15000
+            });
+            const data=JSON.parse(await r.text());
+            if(r.ok&&data&&data.ok!==false&&data.sessionToken){
+              sessionToken=String(data.sessionToken);
+              return true;
+            }
+            return false;
+          }
+          let newSid=await ubusLogin(savedUser||'root',savedPassword||'');
+          if(!newSid&&savedUser&&savedUser!=='root'){
+            newSid=await ubusLogin('root',savedPassword||'');
+            if(newSid)savedUser='root';
+          }
+          if(newSid)ubusSid=newSid;
+          if(savedPassword){
+            try{
+              const r=await options.fetch(base+spec.api,{
+                method:'POST',
+                headers:{Accept:'application/json, text/plain, */*','Content-Type':'application/json; charset=UTF-8',Cookie:''},
+                body:JSON.stringify({action:'auth_login',password:savedPassword}),
+                timeoutMs:12000
+              });
+              const data=JSON.parse(await r.text());
+              if(r.ok&&data&&data.ok!==false){
+                if(data.sessionToken)sessionToken=String(data.sessionToken);
+                if(!ubusSid&&data.ubusSid)ubusSid=String(data.ubusSid);
+              }
+            }catch(_){}
+          }
+          return !!(ubusSid||sessionToken);
+        }catch(_){return false;}
+      })().finally(()=>{reauthPromise=null;});
+      return reauthPromise;
+    }
+    async function apiGet(action,params={},timeoutMs=15000,_retried=false){
       if(options.isActive&&!options.isActive())throw error('旧设备会话已取消','STALE');
       const qs=Object.entries(Object.assign({action},params)).map(([k,v])=>encodeURIComponent(k)+'='+encodeURIComponent(v)).join('&');
       const r=await options.fetch(base+spec.api+'?'+qs,{method:'GET',headers:authHeaders(),timeoutMs});
-      if(r.status===401||r.status===403){authenticated=false;throw error('设备登录已失效，请重新登录','SESSION_EXPIRED');}
+      if(r.status===401||r.status===403){
+        if(!_retried&&action!=='auth_status'&&authenticated&&await reauth())return apiGet(action,params,timeoutMs,true);
+        authenticated=false;throw error('设备登录已失效，请重新登录','SESSION_EXPIRED');
+      }
       if(!r.ok)throw error('Air6 接口失败（HTTP '+r.status+'）',r.status===0?'NETWORK':undefined);
       let data;try{data=JSON.parse(await r.text());}catch(_){throw error('Air6 返回了非 JSON 数据','PROTOCOL');}
       if(!data||typeof data!=='object')throw error('Air6 响应不完整','PROTOCOL');
-      if(data.authRequired){authenticated=false;throw error(data.error||'登录已失效，请重新登录','SESSION_EXPIRED');}
+      if(data.authRequired){
+        if(!_retried&&action!=='auth_status'&&authenticated&&await reauth())return apiGet(action,params,timeoutMs,true);
+        authenticated=false;throw error(data.error||'登录已失效，请重新登录','SESSION_EXPIRED');
+      }
       if(data.ok===false)throw error(data.error||data.message||'Air6 接口返回错误');
       return data;
     }
-    async function apiPost(payload,timeoutMs=45000){
+    async function apiPost(payload,timeoutMs=45000,_retried=false){
       if(options.isActive&&!options.isActive())throw error('旧设备会话已取消','STALE');
+      const hdrs=payload.action==='auth_login'
+        ? {Accept:'application/json, text/plain, */*','Content-Type':'application/json; charset=UTF-8',Cookie:''}
+        : authHeaders({'Content-Type':'application/json; charset=UTF-8'});
       const r=await options.fetch(base+spec.api,{
         method:'POST',
-        headers:authHeaders({'Content-Type':'application/json; charset=UTF-8'}),
+        headers:hdrs,
         body:JSON.stringify(payload),
         timeoutMs
       });
@@ -493,6 +585,7 @@
       let data=null;try{data=JSON.parse(text);}catch(_){}
       if(r.status===401||r.status===403||data?.authRequired){
         if(payload.action==='auth_login')throw error(data?.error||'管理员密码错误','AUTH_REJECTED');
+        if(!_retried&&authenticated&&await reauth())return apiPost(payload,timeoutMs,true);
         authenticated=false;throw error(data?.error||'登录会话已过期，请重新登录','SESSION_EXPIRED');
       }
       if(!r.ok&&!data)throw error('Air6 请求失败（HTTP '+r.status+'）',r.status===0?'NETWORK':undefined);
@@ -500,17 +593,24 @@
       if(data.ok===false)throw error(data.error||data.message||'操作失败');
       return data;
     }
-    async function runAtSafe(cmd,timeoutMs=6000){
-      try{
-        const res=await apiPost({action:'run_at',cmd},timeoutMs);
-        return Array.isArray(res.output)?res.output.join('\n'):String(res.output??(Array.isArray(res.lines)?res.lines.join('\n'):''));
-      }catch(e){
-        if(e.code==='STALE'||e.code==='SESSION_EXPIRED')throw e;
-        return '';
-      }
+    function runAtSafe(cmd,timeoutMs=6000){
+      const task=atQueue.then(async()=>{
+        try{
+          const res=await apiPost({action:'run_at',cmd},timeoutMs);
+          return Array.isArray(res.output)?res.output.join('\n'):String(res.output??(Array.isArray(res.lines)?res.lines.join('\n'):''));
+        }catch(e){
+          if(e.code==='STALE'||e.code==='SESSION_EXPIRED')throw e;
+          return '';
+        }
+      });
+      atQueue=task.catch(()=>{});
+      return task;
     }
-    async function ubusCall(object,method,args={},timeoutMs=12000){
-      if(!ubusSid)throw error('未获取 OpenWrt ubus 会话');
+    async function ubusCall(object,method,args={},timeoutMs=12000,_retried=false){
+      if(!ubusSid){
+        if(!_retried&&authenticated&&await reauth()&&ubusSid)return ubusCall(object,method,args,timeoutMs,true);
+        throw error('未获取 OpenWrt ubus 会话');
+      }
       if(options.isActive&&!options.isActive())throw error('旧设备会话已取消','STALE');
       const r=await options.fetch(base+'/ubus',{
         method:'POST',
@@ -518,10 +618,18 @@
         body:JSON.stringify({jsonrpc:'2.0',id:1,method:'call',params:[ubusSid,object,method,args]}),
         timeoutMs
       });
-      if(r.status===401||r.status===403){ubusSid='';throw error('OpenWrt 会话已失效','SESSION_EXPIRED');}
+      if(r.status===401||r.status===403){
+        ubusSid='';
+        if(!_retried&&authenticated&&await reauth()&&ubusSid)return ubusCall(object,method,args,timeoutMs,true);
+        throw error('OpenWrt 会话已失效','SESSION_EXPIRED');
+      }
       if(!r.ok)throw error('OpenWrt ubus 失败（HTTP '+r.status+'）',r.status===0?'NETWORK':undefined);
       let data;try{data=JSON.parse(await r.text());}catch(_){throw error('OpenWrt ubus 返回非 JSON');}
-      if(data?.result?.[0]===6){ubusSid='';throw error('OpenWrt 会话已过期','SESSION_EXPIRED');}
+      if(data?.result?.[0]===6){
+        ubusSid='';
+        if(!_retried&&authenticated&&await reauth()&&ubusSid)return ubusCall(object,method,args,timeoutMs,true);
+        throw error('OpenWrt 会话已过期','SESSION_EXPIRED');
+      }
       if(!Array.isArray(data?.result)||data.result[0]!==0)throw error('OpenWrt '+object+'.'+method+' 调用失败（'+String(data?.result?.[0]??'err')+'）');
       return data.result[1]||{};
     }
@@ -574,61 +682,51 @@
       return lastScan;
     }
     async function probeBasebandOnce(){
-      if(basebandProbed)return baseband;
-      basebandProbed=true;
-      const raw=await runAtSafe('AT+CGMR',8000);
-      const line=raw.split(/\r?\n/).map(s=>s.trim()).find(s=>s&&!/^(OK|AT\+CGMR)$/i.test(s))||'';
-      baseband=line.replace(/^\+CGMR:\s*/i,'').trim();
+      if(basebandProbed&&baseband)return baseband;
+      const raw=await runAtSafe('AT+CGMR',3500);
+      const line=raw.split(/\r?\n/).map(s=>s.trim()).find(s=>s&&!/^(OK|ERROR|AT\+CGMR|\(无返回内容\))$/i.test(s))||'';
+      const cleaned=line.replace(/^\+CGMR:\s*/i,'').trim();
+      if(cleaned&&!/无返回|error/i.test(cleaned)){baseband=cleaned;basebandProbed=true;}
       return baseband;
     }
     async function probeQosAndExtras(fresh=false){
       if(!fresh&&qosInfo&&Date.now()-qosAt<60000)return qosInfo;
-      let found=null;
-      // 1. Discover data CID (usually 1, occasionally 2 when CID 1 is IMS)
-      const cgd=await runAtSafe('AT+CGDCONT?',5000);
-      const cids=parseDataCid(cgd);
-      for(const cid of cids){
-        const r5g=await runAtSafe('AT+C5GQOSRDP='+cid,5000);
-        found=parseQosResponse(r5g);
-        if(found)break;
-        const r4g=await runAtSafe('AT+CGEQOSRDP='+cid,5000);
-        found=parseQosResponse(r4g);
-        if(found)break;
-      }
-      if(!found){
-        const rAll=await runAtSafe('AT+C5GQOSRDP',5000);
-        found=parseQosResponse(rAll);
-      }
-      if(found){qosInfo=found;qosAt=Date.now();}
-      else if(!qosInfo){qosInfo={qci:'--',dlAmbrMbps:'--',ulAmbrMbps:'--'};qosAt=Date.now()-45000;}
-      // 2. DNS & active bearer APN via AT+CGCONTRDP
-      for(const cid of cids){
-        const dp=await runAtSafe('AT+CGCONTRDP='+cid,5000);
-        const parsed=parseCgcontrdpResponse(dp);
-        if(parsed.dns.length||parsed.apn){pdpInfo=parsed;break;}
-      }
-      // 3. Instant RSSI fallback via AT+CSQ when cell_scan hasn't been fetched yet
-      if(!lastScan?.antennas?.length){
-        const csqRaw=await runAtSafe('AT+CSQ',4000);
-        const rssiVal=parseCsqRssi(csqRaw);
-        if(rssiVal!==null)csqRssi=rssiVal;
-      }
-      // 4. QWRT LED status + device MAC via ubus
-      if(spec.variant==='qwrt'&&ubusSid){
-        try{
-          const led=await ubusCall('luci.led','get',{},5000);
-          if(led?.flags&&typeof led.flags==='object'){
-            ledState=Object.values(led.flags).some(v=>String(v)==='1')?'1':'0';
-            if(Number(led.poll_interval)>=2&&Number(led.poll_interval)<=60)ledPollInterval=Number(led.poll_interval);
-          }
-        }catch(_){}
-        if(!deviceMac){
-          try{
-            const mlo=await ubusCall('luci.air6mlo','status',{},5000);
-            if(mlo?.hostapd?.macaddr)deviceMac=String(mlo.hostapd.macaddr).toUpperCase();
-            else if(mlo?.observed?.address)deviceMac=String(mlo.observed.address).toUpperCase();
-          }catch(_){}
+      const ubusTasks=Promise.all([
+        spec.variant==='qwrt'&&ubusSid?ubusCall('luci.led','get',{},3000).catch(()=>null):Promise.resolve(null),
+        spec.variant==='qwrt'&&ubusSid&&!deviceMac?ubusCall('luci.air6mlo','status',{},3000).catch(()=>null):Promise.resolve(null)
+      ]);
+      const atTask=(async()=>{
+        if(!dataCids||Date.now()-dataCidsAt>300000){
+          const cgd=await runAtSafe('AT+CGDCONT?',3000);
+          dataCids=parseDataCid(cgd);
+          dataCidsAt=Date.now();
         }
+        const cid=dataCids[0]||1;
+        const r5g=await runAtSafe('AT+C5GQOSRDP='+cid,3000);
+        let found=parseQosResponse(r5g);
+        if(!found){
+          const r4g=await runAtSafe('AT+CGEQOSRDP='+cid,2500);
+          found=parseQosResponse(r4g);
+        }
+        if(found){qosInfo=found;qosAt=Date.now();}
+        else if(!qosInfo){qosInfo={qci:'--',dlAmbrMbps:'--',ulAmbrMbps:'--'};qosAt=Date.now()-45000;}
+        const dp=await runAtSafe('AT+CGCONTRDP='+cid,3000);
+        const parsedDp=parseCgcontrdpResponse(dp);
+        if(parsedDp.dns.length||parsedDp.apn)pdpInfo=parsedDp;
+        if(!lastScan?.antennas?.length){
+          const csqRaw=await runAtSafe('AT+CSQ',2500);
+          const rssiVal=parseCsqRssi(csqRaw);
+          if(rssiVal!==null)csqRssi=rssiVal;
+        }
+      })();
+      const [[led,mlo]]=await Promise.all([ubusTasks,atTask]);
+      if(led?.flags&&typeof led.flags==='object'){
+        ledState=Object.values(led.flags).some(v=>String(v)==='1')?'1':'0';
+        if(Number(led.poll_interval)>=2&&Number(led.poll_interval)<=60)ledPollInterval=Number(led.poll_interval);
+      }
+      if(mlo){
+        if(mlo.hostapd?.macaddr)deviceMac=String(mlo.hostapd.macaddr).toUpperCase();
+        else if(mlo.observed?.address)deviceMac=String(mlo.observed.address).toUpperCase();
       }
       return qosInfo;
     }
@@ -954,6 +1052,18 @@
             }
           });
         }
+        if(op==='prefer_100m'){
+          const res=await apiPost({action:'optimize_cellular',preset:'prefer_100m'},45000);
+          qosAt=0;lastTelemetryAt=0;
+          try{await readTelemetry(true);}catch(_){}
+          return await emit('air6NetMaintData',{ok:true,op,message:res.message||'已优选 100MHz 5G-A 主载波（Mode 2 聚合兼容）'});
+        }
+        if(op==='auto_max_ca'){
+          const res=await apiPost({action:'optimize_cellular',preset:'auto_max_ca'},35000);
+          qosAt=0;lastTelemetryAt=0;
+          try{await readTelemetry(true);}catch(_){}
+          return await emit('air6NetMaintData',{ok:true,op,message:res.message||'已恢复全自动多载波驻网'});
+        }
         if(op==='restart_wan'){
           const res=await apiPost({action:'system_action',subAction:'restart_wan'},35000);
           qosAt=0;lastTelemetryAt=0;
@@ -1194,35 +1304,56 @@
 
     return {
       async connect(user,password){
-        authenticated=false;sessionToken='';ubusSid='';lastTelemetry=null;lastTelemetryAt=0;lastScan=null;lastScanAt=0;
-        baseband='';basebandProbed=false;qosInfo=null;qosAt=0;pdpInfo={apn:'',dns:[]};csqRssi=null;deviceMac='';ledState=undefined;
+        authenticated=false;sessionToken='';ubusSid='';reauthPromise=null;savedUser=String(user||'root').trim()||'root';savedPassword=String(password??'');
+        lastTelemetry=null;lastTelemetryAt=0;lastScan=null;lastScanAt=0;
+        baseband='';basebandProbed=false;dataCids=null;dataCidsAt=0;qosInfo=null;qosAt=0;pdpInfo={apn:'',dns:[]};csqRssi=null;deviceMac='';ledState=undefined;
         otaData=null;otaAt=0;firmwareInfo=null;lastWanCounter=null;smsSnapshot=null;
-        const detected=await probeEndpoint(options,fhLine)||await detect(options);
-        if(!detected)throw error('未检测到 Air6 EG / QWRT 接口','PROTOCOL');
+        const detected=initialDetected||await probeEndpoint(options,fhLine,4000)||await detect(Object.assign({},options,{timeoutMs:4000}));
+        initialDetected=null;
+        if(!detected||!detected.fhLine)throw error(detected?.transportError||'未检测到 Air6 EG / QWRT 接口',detected?.transportError?'NETWORK':'PROTOCOL');
         fhLine=detected.fhLine;
         spec=ENDPOINTS[fhLine];
         const auth=detected.authStatus||{};
+        if(auth.blockedError)throw error(auth.blockedError,'AUTH_REJECTED');
+        const needAuth=!!auth.passwordConfigured||auth.authenticated===false;
         if(spec.variant==='eg'){
-          if(!auth.authenticated){
-            if(!password)throw error('该 Air6 EG 设备已设置管理员密码，请输入密码','AUTH_REJECTED');
-            const loginRes=await apiPost({action:'auth_login',password},15000);
+          if(needAuth){
+            if(!savedPassword)throw error('该 Air6 EG 设备已设置管理员密码，请输入密码','AUTH_REJECTED');
+            const loginRes=await apiPost({action:'auth_login',password:savedPassword},10000);
             if(loginRes.sessionToken)sessionToken=String(loginRes.sessionToken);
           }
         }else{
-          ubusSid=await ubusLogin(user||'root',password||'');
-          if(!ubusSid&&!auth.authenticated){
-            if(!password)throw error('该 QWRT 设备已设置管理员密码，请输入 root 密码','AUTH_REJECTED');
-            try{
-              const loginRes=await apiPost({action:'auth_login',password},15000);
-              if(loginRes.sessionToken)sessionToken=String(loginRes.sessionToken);
-            }catch(e){
-              throw error('QWRT 账号或密码错误（默认账号 root）','AUTH_REJECTED');
+          const ubusTask=(async()=>{
+            let sid=await ubusLogin(savedUser,savedPassword);
+            if(!sid&&savedUser!=='root'){
+              const rootSid=await ubusLogin('root',savedPassword);
+              if(rootSid){sid=rootSid;savedUser='root';}
             }
+            return sid;
+          })();
+          const apiLoginTask=savedPassword
+            ? apiPost({action:'auth_login',password:savedPassword},10000).then(res=>({ok:true,res})).catch(err=>({ok:false,err}))
+            : Promise.resolve(null);
+          const [sid,apiLogin]=await Promise.all([ubusTask,apiLoginTask]);
+          ubusSid=sid||'';
+          if(apiLogin?.ok&&apiLogin.res){
+            if(apiLogin.res.sessionToken)sessionToken=String(apiLogin.res.sessionToken);
+            if(!ubusSid&&apiLogin.res.ubusSid)ubusSid=String(apiLogin.res.ubusSid);
+          }
+          if(needAuth&&!ubusSid&&!sessionToken){
+            if(!savedPassword)throw error('该 QWRT 设备已设置管理员密码，请输入 root 密码','AUTH_REJECTED');
+            throw error(apiLogin?.err?.message||'QWRT 账号或密码错误（默认账号 root）','AUTH_REJECTED');
           }
         }
         authenticated=true;
         try{
-          const t=await readTelemetry(false);
+          let t;
+          try{t=await readTelemetry(false);}
+          catch(te){
+            if(te?.code==='NETWORK'&&/超时|timeout/i.test(String(te.message||''))){
+              t=await readTelemetry(false);
+            }else throw te;
+          }
           if(!t||typeof t.modem!=='object')throw error('Air6 遥测数据结构不匹配','PROTOCOL');
           if(options.onDeviceName)options.onDeviceName('SoftBank '+spec.model);
           return {
@@ -1230,34 +1361,56 @@
             data:{modelName:'SoftBank '+spec.model},
             line:{mode:'air6',fhLine,variant:spec.variant,label:spec.label,capabilities:capabilities()}
           };
-        }catch(e){authenticated=false;throw e;}
+        }catch(e){
+          authenticated=false;
+          if(e.code==='SESSION_EXPIRED')throw error(spec.variant==='eg'?'Air6 EG 管理员密码错误或会话被拒绝':'QWRT 账号或密码错误（默认账号 root）','AUTH_REJECTED');
+          throw e;
+        }
       },
       async probe(){
         const auth=await apiGet('auth_status',{},8000);
-        if(auth.authenticated===false){authenticated=false;throw error('登录会话已过期','SESSION_EXPIRED');}
+        if(auth.authenticated===false){
+          if(await reauth()){
+            const retry=await apiGet('auth_status',{},8000);
+            if(retry.authenticated!==false)return true;
+          }
+          authenticated=false;throw error('登录会话已过期','SESSION_EXPIRED');
+        }
         return true;
       },
-      async sample({fresh=false,global=false,smsBadge=false,onOverview}={}){
+      async sample({fresh=false,global=false,smsBadge=false,quick=false,onOverview}={}){
         if(!authenticated)throw error('Air6 会话未登录','SESSION_EXPIRED');
         const t=await readTelemetry(fresh);
         const speed=updateSpeedFromTelemetry(t);
-        const [,qos,ota]=await Promise.all([
-          !basebandProbed?probeBasebandOnce():Promise.resolve(baseband),
-          probeQosAndExtras(fresh),
-          readOta(false)
-        ]);
-        const normalized=normalizeTelemetry(t,{
+        const buildNormalized=(qosVal,otaVal)=>normalizeTelemetry(t,{
           variant:spec.variant,
           scan:lastScan,
           csqRssi,
-          qos,
+          qos:qosVal||qosInfo||{},
           ledStatus:ledState,
           deviceMac,
           speed,
           capabilities:capabilities(),
           baseband,
-          ota
+          ota:otaVal||otaData||{}
         });
+        const immediate=buildNormalized(qosInfo,otaData);
+        if(typeof onOverview==='function')await onOverview(immediate);
+        const runExtras=()=>Promise.all([
+          !basebandProbed?probeBasebandOnce():Promise.resolve(baseband),
+          probeQosAndExtras(fresh),
+          readOta(false)
+        ]);
+        if(quick){
+          if(smsBadge)emit('smsUpdate',{type:'badge',count:Number(t?.system?.unreadSms)||0}).catch(()=>{});
+          runExtras().then(async([,qos,ota])=>{
+            if(!authenticated||(options.isActive&&!options.isActive()))return;
+            if(typeof onOverview==='function')await onOverview(buildNormalized(qos,ota));
+          }).catch(()=>{});
+          return immediate;
+        }
+        const [,qos,ota]=await runExtras();
+        const normalized=buildNormalized(qos,ota);
         if(typeof onOverview==='function')await onOverview(normalized);
         if(global){
           await Promise.allSettled([controlSummary(true),globalViews(),smsBadge?emit('smsUpdate',{type:'badge',count:Number(t?.system?.unreadSms)||0}):null]);

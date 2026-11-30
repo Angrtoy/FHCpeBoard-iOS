@@ -278,6 +278,14 @@ async function launchChrome(url) {
     })()`, 20000);
     check('开局免输入自动发现并直连实机 QWRT，成功渲染运营商', loggedIn);
 
+    // Wait briefly for background AT/ubus enrichment (QCI/AMBR/baseband/MAC) pushed right after instant initial render
+    await waitFor(`(() => {
+      const doc = document.getElementById('page').contentWindow.document;
+      return !/^--/.test(doc.getElementById('dlAmbr')?.textContent || '--') &&
+             (doc.getElementById('air6Baseband')?.textContent || '--') !== '--' &&
+             doc.getElementById('setMac')?.closest('.ios-row')?.style.display !== 'none';
+    })()`, 8000);
+
     const overview = await chrome.evalPage(`(() => {
       const doc = document.getElementById('page').contentWindow.document;
       return {

@@ -46,6 +46,10 @@ final class WebHostViewController: UIViewController {
         buildWebViews()
         installDiagnostics()
         installLifecycleObservers()
+        HttpEngine.shared.onDiagnostic = { [weak self] text in
+            DispatchQueue.main.async { self?.logDiagnostic(text) }
+        }
+        HttpEngine.shared.triggerLocalNetworkPermission()
         loadRuntime()
     }
 
@@ -78,13 +82,17 @@ final class WebHostViewController: UIViewController {
 
     func setAppActive(_ active: Bool) {
         let flag = active ? "true" : "false"
+        if active {
+            let netJS = "window.__IOS_NET = \(jsLiteral(NetworkGateway.snapshot()));"
+            runtime?.evaluateJavaScript(netJS) { _, _ in }
+        }
         runtime?.evaluateJavaScript("window.__lanActive && window.__lanActive(\(flag));") { _, _ in }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        runtime.frame = view.bounds
         page.frame = view.bounds
+        runtime.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
     // MARK: - 组装
@@ -141,12 +149,11 @@ final class WebHostViewController: UIViewController {
             self.page.loadHTMLString(html, baseURL: AssetSchemeHandler.baseURL)
         }
 
-        // runtime 必须留在视图层级里，否则 WKWebView 会挂起它的定时器；
-        // 用 0.01 透明度压在最底层，用户看不到也点不到。
+        // runtime 置于顶层左上角 1x1 不可交互透明像素，避免被不透明 page 100% 遮挡后被 iOS WebKit 降频节流。
         runtime.alpha = 0.01
         runtime.isUserInteractionEnabled = false
-        view.addSubview(runtime)
         view.addSubview(page)
+        view.addSubview(runtime)
     }
 
     private func makeWebView(bridge: BridgeHost, scripts: [String], opaque: Bool) -> WKWebView {

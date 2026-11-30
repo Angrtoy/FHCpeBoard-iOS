@@ -4,7 +4,7 @@
   const N=AndroidCore,STORE='LAN_PROFILES_V1',AUTH_SCHEMA=2;
   let saved;try{saved=JSON.parse(N.kcGet(STORE)||'{}');}catch(_){saved={};}
   let profiles=Array.isArray(saved.profiles)?saved.profiles:[],activeId=saved.activeId||'';
-  let api=null,current=null,online=false,loginBusy=false,loginAutomatic=false,profileEditing=false,writing=false,tickBusy=false;
+  let api=null,current=null,online=false,loginBusy=false,loginAutomatic=false,loginOwnerVersion=0,lastLoginError='',hasRenderedOverview=false,booting=true,profileEditing=false,writing=false,tickBusy=false;
   let nativeActive=window.__lanNativeActive!==false,pageActive=true,foreground=nativeActive,resumePending=false;
   let sessionVersion=0,retryAt=0,retryDelay=5000,retryBlocked=false,nextProbe=0,nextLive=0,nextFull=0,nextSmsBadge=0,smsBadgeBusy=false,nextOtaStatus=0,otaStatusBusy=false;
   let activePage='overview',lastUserActivity=Date.now(),lastConnectedScope='',lastSampleSig='',lastProbeShown=null;
@@ -18,17 +18,20 @@
   const nativeInfo=()=>{try{return JSON.parse(N.nativePing())||{};}catch(_){return {};}};
   const platformLabel=()=>nativeInfo().platform==='ios'?'iOS':'Android';
   const appVersionLabel=()=>{const info=nativeInfo(),label=String(info.ver||'').replace(/^.*-local-/,'LOCAL-')||'LOCAL';return info.nativeCore===false?label+' · 兼容模式':label;};
-  async function probeCandidateHost(rawHost,timeoutMs=1200){
+  async function probeCandidateHost(rawHost,timeoutMs=2500){
     let host;try{host=LanProtocol.address(rawHost);}catch(_){return null;}
-    const air6Task=typeof Air6EgQwrt!=='undefined'&&Air6EgQwrt?.detect
-      ? Air6EgQwrt.detect({host,fetch:__nfetch,timeoutMs}).then(d=>d?{host,fhLine:d.fhLine,user:'root',label:d.label,model:d.model,authRequired:!d.authStatus?.authenticated,passwordless:!!d.authStatus?.authenticated}:null).catch(()=>null)
-      : Promise.resolve(null);
+    if(typeof Air6EgQwrt!=='undefined'&&Air6EgQwrt?.detect){
+      const d=await Air6EgQwrt.detect({host,fetch:__nfetch,timeoutMs,reportTransportError:true}).catch(()=>null);
+      if(d&&d.fhLine&&!d.authStatus?.blockedError){
+        return {host,fhLine:d.fhLine,user:'root',label:d.label,model:d.model,authRequired:!!d.authStatus?.passwordConfigured||!d.authStatus?.authenticated,passwordless:!!d.authStatus?.authenticated&&!d.authStatus?.passwordConfigured};
+      }
+      // If TCP transport itself failed on this IP (dead/refused/timeout), stop immediately instead of flooding cmodem+fh!
+      if(d?.transportError)return null;
+    }
     const cmodemTask=typeof Air6Local!=='undefined'&&Air6Local?.detect
       ? __nfetch(host+'/luci-static/resources/view/modem/cmodem-home.js',{method:'GET',timeoutMs}).then(async r=>r.ok&&(await r.text()).includes('admin/modem/cmodem/api')?{host,fhLine:'air6',user:'root',label:'SoftBank Air6 · cmodem',model:'Air6',authRequired:true,passwordless:false}:null).catch(()=>null)
       : Promise.resolve(null);
     const fhTask=__nfetch(host+'/main.html',{method:'GET',timeoutMs}).then(async r=>r.ok&&/fiberhome|fh|ajaxmethod/i.test(await r.text())?{host,fhLine:'pro',user:'admin',label:'烽火 CPE',model:'FiberHome CPE',authRequired:true,passwordless:false}:null).catch(()=>null);
-    const egQwrt=await air6Task;
-    if(egQwrt)return egQwrt;
     const [cm,fh]=await Promise.all([cmodemTask,fhTask]);
     return cm||fh||null;
   }
@@ -46,24 +49,31 @@
       }
     });
   }
+  const waitCap=(promise,ms=150)=>Promise.race([Promise.resolve(promise).catch(()=>{}),new Promise(r=>setTimeout(r,ms))]);
+  function hostSubnet(rawHost){
+    try{
+      const m=String(rawHost||'').replace(/^https?:\/\//i,'').split(/[\/:]/)[0].match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/);
+      return m?m[1]:'';
+    }catch(_){return '';}
+  }
   async function discoverDevices(){
     const info=nativeInfo();
     const seen=new Set();
     const addCandidate=(arr,item)=>{
       try{const h=LanProtocol.address(item);if(!seen.has(h)){seen.add(h);arr.push(h);}}catch(_){}
     };
-    // Stage 1: prioritize the actual Wi-Fi gateway so discovery finishes in ~30ms without waiting on dead IPs!
+    // Stage 1: race the active Wi-Fi gateway + subnet .1 (QWRT/custom) + subnet .100 (Air6 EG) concurrently (~150ms)!
     const primary=[];
     if(info.gateway)addCandidate(primary,info.gateway);
+    if(info.subnet){addCandidate(primary,info.subnet+'.1');addCandidate(primary,info.subnet+'.100');}
     if(primary.length){
-      const hit=await probeCandidateHost(primary[0],1200);
+      const hit=await firstMatch(primary.map(h=>probeCandidateHost(h,2500)));
       if(hit)return {best:hit,all:[hit],gateway:info.gateway||''};
     }
-    // Stage 2: race subnet & common LAN CPE addresses concurrently; return immediately on first match!
+    // Stage 2: race common LAN CPE addresses concurrently; return immediately on first match!
     const fallbacks=[];
-    if(info.subnet){addCandidate(fallbacks,info.subnet+'.1');addCandidate(fallbacks,info.subnet+'.100');}
     for(const ip of ['192.168.1.1','192.168.1.100','192.168.3.1','192.168.8.1'])addCandidate(fallbacks,ip);
-    const hit=await firstMatch(fallbacks.map(h=>probeCandidateHost(h,1200)));
+    const hit=await firstMatch(fallbacks.map(h=>probeCandidateHost(h,2000)));
     return {best:hit||null,all:hit?[hit]:[],gateway:info.gateway||''};
   }
   const persist=()=>N.kcSet(STORE,JSON.stringify({profiles,activeId}));
@@ -106,9 +116,12 @@
     const option=(key,fallback)=>typeof input[key]==='boolean'?input[key]:credentialsMatch&&typeof old[key]==='boolean'?old[key]:fallback;
     const rawPass=input.password!==undefined?input.password:input.pass;
     const resolvedPass=rawPass!==undefined?String(rawPass):(credentialsMatch?String(old.password||''):'');
-    const p={id:old?.id||String(input.id||'lan-'+Date.now()+'-'+Math.random().toString(36).slice(2,8)),host,name:String(input.name||old?.name||host),nameCustom:typeof input.nameCustom==='boolean'?input.nameCustom:!!old?.nameCustom,username,password:resolvedPass,fhLine:String(input.fhLine||(credentialsMatch?old.fhLine:'')||''),refresh:option('refresh',true),refreshSec:refreshSec(input.refreshSec??(credentialsMatch?old.refreshSec:undefined)),reconnect:option('reconnect',true),autoLogin:option('autoLogin',false),verified:false,authSchema:credentialsMatch?Number(old.authSchema)||AUTH_SCHEMA:AUTH_SCHEMA};
+    const resolvedFhLine=input.fhLine!==undefined?String(input.fhLine||''):(credentialsMatch?String(old.fhLine||''):'');
+    const p={id:old?.id||String(input.id||'lan-'+Date.now()+'-'+Math.random().toString(36).slice(2,8)),host,name:String(input.name||old?.name||host),nameCustom:typeof input.nameCustom==='boolean'?input.nameCustom:!!old?.nameCustom,username,password:resolvedPass,fhLine:resolvedFhLine,refresh:option('refresh',true),refreshSec:refreshSec(input.refreshSec??(credentialsMatch?old.refreshSec:undefined)),reconnect:option('reconnect',true),autoLogin:option('autoLogin',false),verified:false,authSchema:credentialsMatch?Number(old.authSchema)||AUTH_SCHEMA:AUTH_SCHEMA};
     p.authBlocked=!!(old?.authBlocked&&same(old,p));
-    p.verified=!!(old&&old.verified&&Number(old.authSchema)===AUTH_SCHEMA&&same(old,p));return p;
+    p.verified=!!(old&&old.verified&&Number(old.authSchema)===AUTH_SCHEMA&&same(old,p));
+    if(old&&!same(old,p))clearAuthCache(p);
+    return p;
   }
   function save(p){const i=profiles.findIndex(x=>x.id===p.id);if(i<0)profiles.push(p);else profiles[i]=p;activeId=p.id;persist();}
   function retryable(e){return !['AUTH_REJECTED','VALIDATION','PROTOCOL'].includes(e.code);}
@@ -139,15 +152,23 @@
     finally{otaStatusBusy=false;}
   }
   async function login(input,automatic){
-    if(!automatic&&loginBusy&&loginAutomatic)await new Promise(resolve=>loginWaiters.push(resolve));
-    if(loginBusy||writing||automatic&&profileEditing)return;loginBusy=true;loginAutomatic=automatic;let started=false,authenticated=false,version=sessionVersion,p=null;
+    if(automatic&&(loginBusy||writing||profileEditing))return false;
+    if(!automatic&&writing)return false;
+    if(!automatic&&loginBusy&&loginAutomatic){
+      // Immediately preempt any stalled background auto-login when the user acts manually!
+      sessionVersion++;loginBusy=false;loginAutomatic=false;
+    }
+    if(loginBusy)return false;
+    let started=false,authenticated=false,version=++sessionVersion,p=null;
+    loginBusy=true;loginAutomatic=!!automatic;loginOwnerVersion=version;lastLoginError='';
     try{
       if(!automatic)lastUserActivity=Date.now();
       p=profile(input);
-      const previous=api;version=++sessionVersion;started=true;online=false;lastSampleSig='';lastProbeShown=null;api=null;current=p;retryAt=0;retryBlocked=false;nextSmsBadge=0;smsBadgeBusy=false;nextOtaStatus=0;otaStatusBusy=false;
+      const previous=api;started=true;online=false;lastSampleSig='';lastProbeShown=null;api=null;current=p;retryAt=0;retryBlocked=false;nextSmsBadge=0;smsBadgeBusy=false;nextOtaStatus=0;otaStatusBusy=false;
       await state({automatic,busy:true,open:!automatic,message:automatic?'正在自动登录设备…':'正在登录设备…'});await status();
-      await retiredQueue;await Promise.allSettled([previous?.queue,previous?.speedFlight]);
-      stale(version);try{AndroidCore.clearHttpSession?.(p.host);}catch(_){}const candidate=makeApi(p,version);await candidate.login(p.username,p.password);stale(version);
+      await waitCap(Promise.allSettled([retiredQueue,previous?.queue,previous?.speedFlight]),150);
+      stale(version);try{AndroidCore.clearHttpSession?.(automatic?p.host:'');}catch(_){}
+      const candidate=makeApi(p,version);await candidate.login(p.username,p.password);stale(version);
       candidate.setReconnect(p.reconnect);api=candidate;online=true;p.verified=true;p.authBlocked=false;p.authSchema=AUTH_SCHEMA;
       authenticated=true;
       if(candidate.line?.mode)p.fhLine=candidate.line.mode==='air6'?(candidate.line.fhLine||'air6'):['enc','legacy'].includes(candidate.line.mode)?'pro2':'pro';
@@ -159,31 +180,48 @@
       lastConnectedScope=connectedScope;
       await state({automatic,syncProfiles:true,busy:false,success:true,message:'登录成功 · '+candidate.line.label});await config();await status();
       await ui('setSuperMode',candidate.line?.mode!=='air6'&&/^superadmin$/i.test(p.username)?'1':'0');
-      await refresh();
-      if(candidate.line?.mode==='air6'){await api.action({action:'air6ReadControlSummary'});await probeSmsBadge(true);await probeOtaStatus(true);}
-      if(activePage==='neighbor')await api.action({action:'switchPage',page:'neighbor'});
+      // Render initial dashboard immediately (<10ms from cached telemetry) right after modal closes and state resets!
+      await refresh(false,false,candidate.line?.mode==='air6');stale(version);
+      if(candidate.line?.mode==='air6'){
+        Promise.allSettled([
+          api.action({action:'air6ReadControlSummary'}),
+          probeSmsBadge(true),
+          probeOtaStatus(true),
+          activePage==='neighbor'?api.action({action:'switchPage',page:'neighbor'}):null
+        ]).catch(()=>{});
+      }else if(activePage==='neighbor'){
+        api.action({action:'switchPage',page:'neighbor'}).catch(()=>{});
+      }
+      return true;
     }catch(e){
-      if(e.code==='STALE'||version!==sessionVersion)return;
-      if(authenticated){await networkFailure(e);return;}
+      if(e.code==='STALE'||version!==sessionVersion)return false;
+      if(authenticated){await networkFailure(e);return false;}
       if(e.code==='AUTH_REJECTED'&&p){
         const stored=profiles.find(x=>x.id===p.id&&same(x,p));
         if(stored){stored.verified=false;stored.authBlocked=true;stored.fhLine='';stored.authSchema=AUTH_SCHEMA;clearAuthCache(stored);persist();}
         p.verified=false;p.authBlocked=true;p.fhLine='';
       }
       if(started){online=false;retryBlocked=!retryable(e);scheduleRetry();}
-      await state({automatic,busy:false,error:true,open:!automatic||!retryable(e),message:e.message||'设备连接失败'});await status();
-    }finally{loginBusy=false;loginAutomatic=false;for(const resolve of loginWaiters.splice(0))resolve();}
+      if(version===loginOwnerVersion){loginBusy=false;loginAutomatic=false;}
+      lastLoginError=String(e.message||'设备连接失败');
+      const shouldOpen=!automatic||!retryable(e)||!hasRenderedOverview;
+      await state({automatic,busy:false,error:true,open:shouldOpen,message:lastLoginError});await status();
+      return false;
+    }finally{
+      if(version===loginOwnerVersion){loginBusy=false;loginAutomatic=false;}
+      if(!loginBusy){for(const resolve of loginWaiters.splice(0))resolve();}
+    }
   }
-  async function refresh(force,global=false){
+  async function refresh(force,global=false,quick=false){
     if(!api||!online)return;if(force){lastSampleSig='';lastProbeShown=null;}
     const started=Date.now(),version=sessionVersion;let published=false;
     const publish=async data=>{
-      stale(version);published=true;if(lastLiveAt>started)data=Object.assign({},data,{downSpeed:undefined,upSpeed:undefined});const sig=sampleSig(data);
+      stale(version);published=true;hasRenderedOverview=true;if(lastLiveAt>started)data=Object.assign({},data,{downSpeed:undefined,upSpeed:undefined});const sig=sampleSig(data);
       if(!sig||sig!==lastSampleSig){lastSampleSig=sig;await ui('updateData',data);}
       else if(data&&(data.downSpeed!=null||data.upSpeed!=null))await ui('updateSpeed',{down:data.downSpeed,up:data.upSpeed});
       if(lastProbeShown!==true){lastProbeShown=true;await ui('probeResult',true);}
     };
-    const data=await api.sample({fresh:!!force||global,global,smsBadge:activePage!=='sms',onOverview:publish});stale(version);
+    const data=await api.sample({fresh:!!force||global,global,quick,smsBadge:activePage!=='sms',onOverview:publish});stale(version);
     if(!published)await publish(data);
     const sec=refreshSec(current?.refreshSec);if(!nextFull)nextFull=sec>0?started+sec*1000:0;
     if(!isAir6Line(current?.fhLine)||!nextLive)nextLive=Date.now()+1000;
@@ -219,15 +257,23 @@
     await ui('localAccountsSaved',{ok:true,count:profiles.length});await config();await status();
   }
   async function testConnection(msg){
-    if(loginBusy||writing)return;loginBusy=true;
+    if(writing)return;
+    if(loginBusy&&loginAutomatic){sessionVersion++;loginBusy=false;loginAutomatic=false;}
+    if(loginBusy){await ui('localTestResult',{ok:false,reason:'busy',message:'正在登录中，请稍候再试'});return;}
+    const version=++sessionVersion;
+    loginBusy=true;loginAutomatic=false;loginOwnerVersion=version;
     try{
-      const p=profile(msg),previous=api,version=++sessionVersion;
+      const p=Object.assign(profile(msg),{fhLine:''}),previous=api;
       online=false;api=null;current=null;retryAt=0;retryBlocked=true;
-      await retiredQueue;await previous?.queue?.catch(()=>{});
+      await waitCap(Promise.allSettled([retiredQueue,previous?.queue]),150);
+      try{AndroidCore.clearHttpSession?.('');}catch(_){}
       const candidate=makeApi(p,version),result=await candidate.login(p.username,p.password);
-      await ui('localTestResult',{ok:true,model:result.data?.modelName||'',message:'测试成功，请点击登录保存并进入看板'});
+      await ui('localTestResult',{ok:true,model:result.data?.modelName||'',message:'测试成功，请点击保存并登录进入看板'});
     }catch(e){await ui('localTestResult',{ok:false,reason:e.reason||'fail',message:e.message});}
-    finally{loginBusy=false;await state({busy:false});await status();}
+    finally{
+      if(version===loginOwnerVersion){loginBusy=false;loginAutomatic=false;}
+      await state({busy:false});await status();
+    }
   }
   async function restoreWallpaper(){const data=N.kcGet('LAN_WALLPAPER');if(data)await __nevalJS('window.wallpaperChunk&&window.wallpaperChunk(0,1,'+JSON.stringify(data)+')');return !!data;}
   async function action(msg){
@@ -254,7 +300,9 @@
       }
       case 'lanLogin':return login(msg.profile,false);
       case 'lanDiscover':{
-        if(loginBusy||writing)return;
+        if(writing)return;
+        if(loginBusy&&loginAutomatic){sessionVersion++;loginBusy=false;loginAutomatic=false;}
+        if(loginBusy)return;
         await ui('lanDiscovered',{scanning:true,message:'正在自动识别局域网路由器…'});
         const {best,all,gateway}=await discoverDevices();
         if(!best){
@@ -337,7 +385,7 @@
     if(!msg?.action)return Promise.resolve();
     if(msg.action==='lanProfileEditing'){
       profileEditing=!!msg.open;retryAt=0;
-      if(profileEditing&&loginBusy&&loginAutomatic){sessionVersion++;api=null;online=false;retryBlocked=true;}
+      if(profileEditing&&loginBusy&&loginAutomatic){sessionVersion++;loginBusy=false;loginAutomatic=false;api=null;online=false;retryBlocked=true;status().catch(()=>{});}
       api?.setReconnect(!profileEditing&&!!current?.reconnect);
       if(!profileEditing&&!online)scheduleRetry();
       return Promise.resolve();
@@ -360,7 +408,7 @@
   }
   window.__lanActive=value=>{window.__lanNativeActive=!!value;return Promise.resolve(setForeground('native',!!value)).catch(networkFailure);};
   async function tick(){
-    if(!foreground||profileEditing||loginBusy||writing||tickBusy)return;tickBusy=true;const resumed=resumePending,version=sessionVersion;resumePending=false;
+    if(booting||!foreground||profileEditing||loginBusy||writing||tickBusy)return;tickBusy=true;const resumed=resumePending,version=sessionVersion;resumePending=false;
     try{
       if(!online){const p=recoveryProfile();if(p&&(resumed||retryAt&&Date.now()>=retryAt)){retryAt=0;await login(p,true);}return;}
       // Full global samples already verify the session. An extra heartbeat
@@ -397,35 +445,63 @@
       }
     }catch(e){if(version===sessionVersion)await networkFailure(e);}finally{tickBusy=false;if(resumePending&&foreground)Promise.resolve().then(tick).catch(networkFailure);}
   }
+  async function bootDiscoverAndApply(fallbackError,startVersion){
+    const {best,all,gateway}=await discoverDevices();
+    if((startVersion!==undefined&&sessionVersion!==startVersion)||online||profileEditing||loginBusy)return false;
+    if(best){
+      const existing=profiles.find(x=>x.host===best.host);
+      if(existing&&canAutoLogin(existing)){
+        const ok=await login(existing,true);
+        if(ok)return true;
+      }
+      if(best.passwordless){
+        await ui('lanDiscovered',{ok:true,best,all,message:'已自动识别 '+best.label+'（'+best.host.replace(/^https?:\/\//,'')+'）· 免密直连中…'});
+        const ok=await login({host:best.host,username:best.user,password:'',fhLine:best.fhLine,name:best.model},true);
+        if(ok)return true;
+      }
+      await state({syncProfiles:true,open:true});
+      await ui('lanDiscovered',{ok:true,best,all,message:'已自动识别 '+best.label+'（'+best.host.replace(/^https?:\/\//,'')+'），请输入管理密码'});
+      return false;
+    }
+    if(fallbackError){
+      await state({syncProfiles:true,open:true,error:true,message:fallbackError});
+      return false;
+    }
+    await state({syncProfiles:true,open:true,error:false,message:''});
+    await ui('lanDiscovered',{ok:false,gateway,message:gateway?'已读取当前网关 '+gateway+'，请核对后登录':'未自动发现设备，请输入路由器 IP（如 192.168.1.1 或 192.168.1.100）'});
+    return false;
+  }
   async function boot(){
     const page=N.assetRead('fhcpeweb.html'),adapter=N.assetRead('lan_ui.js'),images=N.assetRead('upstream_images.js'),css=N.assetRead('android_ui.css');
     await __nloadHTML(page.replace('</head>','<style>'+css+'</style><script>'+images+'</'+'script></head>').replace('</body>','<script>'+N.assetRead('device_address.js')+'</'+'script><script>'+adapter+'</'+'script><script>'+N.assetRead('air6_automation.js')+'</'+'script><script>'+N.assetRead('air6_ui.js')+'</'+'script><script>'+N.assetRead('sms_cards.js')+'</'+'script></body>'));
     await makeApi(selected()||{host:'192.168.8.1'},sessionVersion).initialize();
-    const p=selected(),autoEligible=canAutoLogin(p);
-    // Do not open a modal for a verified auto-login profile or when auto-discovering
-    // a passwordless Air6 router on first launch.
-    if(foreground&&!p){
-      await state({syncProfiles:true,open:false,message:'正在自动识别局域网设备…'});await config();await status();await restoreWallpaper();
-      try{
-        const {best,all,gateway}=await discoverDevices();
-        if(best&&best.passwordless){
-          await ui('lanDiscovered',{ok:true,best,all,message:'已自动识别 '+best.label+'（'+best.host.replace(/^https?:\/\//,'')+'）· 免密直连中…'});
-          await login({host:best.host,username:best.user,password:'',fhLine:best.fhLine,name:best.model},true);
-        }else if(best){
-          await state({syncProfiles:true,open:true});
-          await ui('lanDiscovered',{ok:true,best,all,message:'已自动识别 '+best.label+'（'+best.host.replace(/^https?:\/\//,'')+'），请输入管理密码'});
-        }else{
-          await state({syncProfiles:true,open:true});
-          await ui('lanDiscovered',{ok:false,gateway,message:gateway?'已读取当前网关 '+gateway+'，请核对后登录':'未自动发现设备，请输入路由器 IP（如 192.168.1.1 或 192.168.1.100）'});
-        }
-      }catch(_){
-        await state({syncProfiles:true,open:true});
-      }
-    }else{
-      await state({syncProfiles:true,open:!autoEligible});await config();await status();await restoreWallpaper();
-      if(foreground&&autoEligible)await login(p,true);
-    }
     setInterval(()=>Promise.allSettled([tick().catch(networkFailure),speedTick()]),1000);
+    const p=selected(),autoEligible=canAutoLogin(p);
+    try{
+      if(foreground&&!p){
+        await state({syncProfiles:true,open:false,message:'正在自动识别局域网设备…'});await config();await status();await restoreWallpaper();
+        await bootDiscoverAndApply('',sessionVersion);
+      }else{
+        await state({syncProfiles:true,open:!autoEligible});await config();await status();await restoreWallpaper();
+        if(foreground&&autoEligible){
+          const ok=await login(p,true);
+          const afterVer=sessionVersion,failMsg=lastLoginError;
+          if(!ok&&!online&&!profileEditing&&!p.authBlocked&&!/本地网络权限/.test(failMsg)){
+            // 仅当保存的地址与当前 Wi-Fi 网段不一致（例如路由器改过后台 IP）时才自动重扫，
+            // 避免同网段登录失败后白等 4.5s 且覆盖精确错误提示！
+            const info=nativeInfo();
+            const savedSub=hostSubnet(p.host);
+            if(!info.subnet||!savedSub||savedSub!==info.subnet){
+              await bootDiscoverAndApply(failMsg,afterVer);
+            }
+          }
+        }
+      }
+    }catch(_){
+      if(!online)await state({syncProfiles:true,open:true});
+    }finally{
+      booting=false;
+    }
   }
   boot().catch(e=>N.log('LAN bootstrap failed: '+e.message));
 })();
