@@ -19,8 +19,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_MGR="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          if [ -n "$SDK_MGR" ]; then
+            yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -32,15 +36,18 @@ jobs:
           node test/bridge.contract.test.js
           node test/air6_eg_qwrt.acceptance.test.js --offline
 
-      - name: Build Debug & Release APKs
+      - name: Build Installable Release APK
         working-directory: android
-        run: gradle assembleDebug assembleRelease --no-daemon
+        run: |
+          gradle assembleRelease --no-daemon
+          mkdir -p ../dist
+          VER="$(grep -oE '1\.4\.3-local-[0-9]+' app/build.gradle.kts | head -n 1)"
+          cp app/build/outputs/apk/release/app-release.apk "../dist/FHCpeBoard-${VER:-1.4.3}-android.apk"
+          ls -lh ../dist/*.apk
 
-      - name: Upload APK artifacts
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FHCpeBoard-Android-APKs
-          path: |
-            android/app/build/outputs/apk/debug/*.apk
-            android/app/build/outputs/apk/release/*.apk
+          name: FHCpeBoard-Android-APK
+          path: dist/*.apk
           if-no-files-found: error
